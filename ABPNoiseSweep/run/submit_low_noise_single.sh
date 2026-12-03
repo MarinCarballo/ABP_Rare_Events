@@ -22,7 +22,7 @@ cd "$PROJECT_DIR"
 
 # Keep the supplied physical/numerical setup and move kernel for comparison.
 ABP_POTENTIAL_LAMBDA=2.5
-ABP_DT=0.01
+: "${ABP_DT:=0.01}"   # overridable for the time-step convergence test (default unchanged)
 ABP_INTEGRATOR=euler
 ABP_NOISE_PROPOSAL=random_walk
 ABP_MOVE_WEIGHTS=0.0,0.05,0.55,0.40
@@ -74,6 +74,8 @@ printf -v D_TAG '%.12g' "$ABP_D_VALUES"
 printf -v T_TAG '%.12g' "$ABP_TRAJECTORY_T"
 printf -v V_TAG '%.12g' "$ABP_V"
 CASE_TAG="lambda2p5_D${D_TAG//./p}_T${T_TAG//./p}_v${V_TAG//./p}"
+printf -v DT_TAG '%.12g' "$ABP_DT"
+[[ "$DT_TAG" == 0.01 ]] || CASE_TAG="${CASE_TAG}_dt${DT_TAG//./p}"
 if [[ -n "${SLURM_ARRAY_TASK_ID:-}" ]]; then
     echo "ERROR: this is a single-case submission; omit sbatch --array." >&2; exit 1
 fi
@@ -134,7 +136,7 @@ export ABP_N_PROD_OBS_TOTAL ABP_N_PROD_CHAINS ABP_N_THERM_PROD ABP_PROD_STRIDE A
 export ABP_PATH_OBSERVATION_STRIDE ABP_PATH_TIME_STRIDE ABP_ACTIVE_WORK_OBSERVATION_STRIDE
 export ABP_PATH_FILTER_X_MIN ABP_N_PATH_THETA_BINS ABP_SAVED_PATH_TIME_THIN ABP_MAX_SAVED_PATHS_PER_WINDOW
 export ABP_ROUNDTRIP_AVG_TARGET_FRACTION ABP_ROUNDTRIP_CONVERGENCE_HITS ABP_ROUNDTRIP_TARGET ABP_SAVE_CSV
-echo "Single lower-noise case: D=Dt=Dr=$ABP_D_VALUES | v=$ABP_V | T=$ABP_TRAJECTORY_T | lambda=$ABP_POTENTIAL_LAMBDA"
+echo "Single lower-noise case: D=Dt=Dr=$ABP_D_VALUES | v=$ABP_V | T=$ABP_TRAJECTORY_T | dt=$ABP_DT | lambda=$ABP_POTENTIAL_LAMBDA"
 echo "MUCA iterations=$ABP_N_ITER | final iteration moves=$ABP_N_ITER_STEPS_PER_ITER | production moves=$ABP_N_PROD_OBS_TOTAL"
 echo "Output: $ABP_OUTPUT_DIR"
 "$JULIA_CMD" --startup-file=no --project=. --threads="$JULIA_NUM_THREADS" "$RUNNER" "$@"
