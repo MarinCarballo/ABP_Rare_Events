@@ -1,217 +1,135 @@
 #!/usr/bin/env julia
 
-# One fixed-noise, one-speed task:
-#   MUCA -> freeze learned weights -> production -> JLD2/CSV output.
-
+# One selected (D, T, v, lambda) case. Both package versions support learning
+# MUCA followed by production. Weight reuse needs the checkpoint API.
 import Pkg
-
 const PROJECT_ROOT = normpath(joinpath(@__DIR__, ".."))
-Pkg.activate(PROJECT_ROOT)
-
+if Base.active_project() != joinpath(PROJECT_ROOT, "Project.toml")
+    Pkg.activate(PROJECT_ROOT)
+end
 using ABPNoiseSweep
 
-env_int(name::AbstractString, default::Integer) =
-    parse(Int, get(ENV, name, string(default)))
+haskey(ENV, "ABP_D_VALUES") || error("Set ABP_D_VALUES to exactly one selected D value.")
+haskey(ENV, "ABP_V") || error("Set ABP_V to the selected propulsion speed.")
+const HAS_RUNTIME_OPTIONS = isdefined(ABPNoiseSweep, :abp_runtime_options)
+const RUN_OPTIONS = if HAS_RUNTIME_OPTIONS
+    ABPNoiseSweep.abp_runtime_options(ARGS)
+else
+    requests_reuse = !isempty(strip(get(ENV, "ABP_MUCA_WEIGHTS_FILE", ""))) ||
+        any(arg -> arg == "--production-only" || startswith(arg, "--muca-weights=") ||
+            startswith(arg, "--legacy-potential-lambda=") || startswith(arg, "--legacy-integrator="), ARGS)
+    requests_reuse && error("MUCA weight reuse requires the updated ABPNoiseSweep src/.")
+    println("Using the installed package's MUCA and production driver.")
+    (muca_weights_file=nothing,)
+end
+cfg = abp_config_from_args(ARGS)
+if !HAS_RUNTIME_OPTIONS
+    cfg.seed = parse(Int, get(ENV, "ABP_SEED", string(cfg.seed)))
+    for arg in ARGS
+        if startswith(arg, "--seed=")
+            cfg.seed = parse(Int, split(arg, '='; limit=2)[2])
+        end
+    end
+end
+length(cfg.D_values) == 1 || error("This runner requires exactly one D value per array task.")
+const D = only(cfg.D_values)
+isfinite(D) && D > 0 || error("D must be finite and positive.")
+isfinite(cfg.v) && cfg.v >= 0 || error("v must be finite and nonnegative.")
+isfinite(cfg.trajectory_T) && cfg.trajectory_T > 0 || error("trajectory_T must be finite and positive.")
+isfinite(cfg.dt) && cfg.dt > 0 || error("dt must be finite and positive.")
 
-env_float(name::AbstractString, default::Real) =
-    parse(Float64, get(ENV, name, string(default)))
+# Keep the same endpoint bias, starting point, potential, and histogram setup as
+# the fixed-D speed study. D/T change the selected model, not its numerical rule.
+cfg.bias_min = -1.8
+cfg.bias_max = 1.5
+cfg.dbias = 0.05
+cfg.xT_min = -1.0
+cfg.xT_max = 1.0
+cfg.xT_extension_margin = 0.2
+cfg.x0_vec = [-1.0, 0.0]
+cfg.potential_active = true
+cfg.scale_n_iter_with_D = false
+cfg.D_scaling_reference = 0.025
+cfg.production_parallel = true
+cfg.save_plots = false
+cfg.show_plots = false
 
-function env_bool(name::AbstractString, default::Bool)
-    value = lowercase(strip(get(ENV, name, string(default))))
-    return value in ("1", "true", "yes", "y", "on")
+# The screening profile is a budget cap, not a convergence claim. Explicit
+# environment settings retain precedence; --smoke keeps its smaller CLI budget.
+if !("--smoke" in ARGS)
+    for (field, variable, value) in (
+        (:n_iter, "ABP_N_ITER", 60),
+        (:n_iter_steps_per_iter, "ABP_N_ITER_STEPS_PER_ITER", 200_000_000),
+        (:n_therm_muca, "ABP_N_THERM_MUCA", 200_000),
+        (:n_prod_obs_total, "ABP_N_PROD_OBS_TOTAL", 5_000_000_000),
+        (:n_therm_prod, "ABP_N_THERM_PROD", 1_000_000),
+        (:prod_stride, "ABP_PROD_STRIDE", 10_000),
+        (:roundtrip_stride, "ABP_ROUNDTRIP_STRIDE", 10_000),
+        (:path_observation_stride, "ABP_PATH_OBSERVATION_STRIDE", 1_000),
+        (:path_time_stride, "ABP_PATH_TIME_STRIDE", 1),
+        (:active_work_observation_stride, "ABP_ACTIVE_WORK_OBSERVATION_STRIDE", 10_000),
+        (:saved_path_time_thin, "ABP_SAVED_PATH_TIME_THIN", 1),
+        (:max_saved_paths_per_window, "ABP_MAX_SAVED_PATHS_PER_WINDOW", 120),
+        (:roundtrip_convergence_hits, "ABP_ROUNDTRIP_CONVERGENCE_HITS", 5),
+    )
+        haskey(ENV, variable) || setproperty!(cfg, field, value)
+    end
 end
 
 number_tag(value::Real) = replace(string(Float64(value)), "." => "p", "-" => "m")
-
-# -----------------------------------------------------------------------------
-# Fixed physical parameter and array-selected speed
-# -----------------------------------------------------------------------------
-
-const D = 0.025
-
-haskey(ENV, "ABP_V") || error(
-    "ABP_V is not set. The Slurm array script must select one propulsion speed."
-)
-const V = parse(Float64, ENV["ABP_V"])
-
-const OUTPUT_DIR = get(
-    ENV,
-    "ABP_OUTPUT_DIR",
-    joinpath("data", "fixed_D0p025_speed_landscape", "v_$(number_tag(V))"),
-)
-
-# -----------------------------------------------------------------------------
-# -----------------------------------------------------------------------------
-
-const N_MUCA_ITER = env_int("ABP_N_ITER", 200)
-const MUCA_MOVES_LAST_ITER =
-    env_int("ABP_N_ITER_STEPS_PER_ITER", 800_000_000)
-const N_THERM_MUCA =
-    env_int("ABP_N_THERM_MUCA", 1_000_000)
-
-const N_PRODUCTION_MOVES =
-    env_int("ABP_N_PROD_OBS_TOTAL", 50_000_000_000)
-const N_THERM_PRODUCTION =
-    env_int("ABP_N_THERM_PROD", 1_000_000)
-const N_PRODUCTION_CHAINS = min(
-    env_int("ABP_N_PROD_CHAINS", Threads.nthreads()),
-    Threads.nthreads(),
-)
-
-const PROD_STRIDE =
-    env_int("ABP_PROD_STRIDE", 10_000)
-const ROUNDTRIP_STRIDE =
-    env_int("ABP_ROUNDTRIP_STRIDE", 10_000)
-
-const PATH_OBSERVATION_STRIDE =
-    env_int("ABP_PATH_OBSERVATION_STRIDE", 1_000)
-const PATH_TIME_STRIDE =
-    env_int("ABP_PATH_TIME_STRIDE", 1)
-const ACTIVE_WORK_OBSERVATION_STRIDE =
-    env_int("ABP_ACTIVE_WORK_OBSERVATION_STRIDE", 10_000)
-const PATH_FILTER_X_MIN =
-    env_float("ABP_PATH_FILTER_X_MIN", -1.0)
-const N_PATH_THETA_BINS =
-    env_int("ABP_N_PATH_THETA_BINS", 180)
-
-# Additive Gaussian random-walk proposal amplitudes.
-const BLOCK_DXI = env_float("ABP_BLOCK_DXI", 0.05)
-const LOCAL_DXI = env_float("ABP_LOCAL_DXI", 0.8)
-
-const ROUNDTRIP_TOTAL_TARGET_FRACTION =
-    env_float("ABP_ROUNDTRIP_TOTAL_TARGET_FRACTION", 0.5)
-const ROUNDTRIP_CONVERGENCE_HITS =
-    env_int("ABP_ROUNDTRIP_CONVERGENCE_HITS", 5)
-const ROUNDTRIP_TARGET =
-    env_int("ABP_ROUNDTRIP_TARGET", 50)
-    
-cfg = ABPNoiseSweepConfig(
-    seed = 42,
-
-    # Physical model: D is fixed; only V changes between array tasks.
-    trajectory_T = env_float("ABP_TRAJECTORY_T", 40.0),
-    dt = env_float("ABP_DT", 1e-2),
-    v = V,
-    D_values = Float64[D],
-    potential_active = true,
-    potential_lambda = env_float("ABP_POTENTIAL_LAMBDA", 2.5),
-
-    # MUCA on x(T).  No D-dependent scaling because D is fixed.
-    bias_min = -1.8,
-    bias_max = 1.5,
-    dbias = 0.05,
-    xT_min = -1.0,
-    xT_max = 1.0,
-    xT_extension_margin = 0.2,
-    n_iter = N_MUCA_ITER,
-    n_iter_steps_per_iter = MUCA_MOVES_LAST_ITER,
-    n_therm_muca = N_THERM_MUCA,
-    D_scaling_reference = D,
-    scale_n_iter_with_D = false,
-    block_dxi = BLOCK_DXI,
-    local_dxi = LOCAL_DXI,
-    move_weights = Float64[0.0, 0.05, 0.55, 0.40],
-
-    # Honor the settings submitted by the Slurm wrapper.
-    roundtrip_target = ROUNDTRIP_TARGET,
-    roundtrip_avg_target_fraction = ROUNDTRIP_TOTAL_TARGET_FRACTION,
-    roundtrip_convergence_hits = ROUNDTRIP_CONVERGENCE_HITS,
-
-    # Production begins immediately after MUCA in this same Julia process.
-    production_parallel = true,
-    n_prod_chains = N_PRODUCTION_CHAINS,
-    n_therm_prod = N_THERM_PRODUCTION,
-    n_prod_obs_total = N_PRODUCTION_MOVES,
-    prod_stride = PROD_STRIDE,
-    roundtrip_stride = ROUNDTRIP_STRIDE,
-
-    # Whole-path landscape conditioned on x(T)>0.5.
-    path_observation_stride = PATH_OBSERVATION_STRIDE,
-    path_time_stride = PATH_TIME_STRIDE,
-    active_work_observation_stride = ACTIVE_WORK_OBSERVATION_STRIDE,
-    path_filter_x_min = PATH_FILTER_X_MIN,
-    saved_path_time_thin = 5,
-    max_saved_paths_per_window = 120,
-
-    # Histogram resolution.
-    y_abs = 2.0,
-    n_y_bins = 241,
-    n_y_int_bins = 241,
-    path_x_min = -1.5,
-    path_x_max = 1.5,
-    n_path_x_bins = 241,
-    n_path_theta_bins = N_PATH_THETA_BINS,
-
-    output_dir = OUTPUT_DIR,
-    save_csv = env_bool("ABP_SAVE_CSV", true),
-    save_plots = false,
-    show_plots = false,
-)
-
-# Apply the same diagnostic/storage/integrator overrides as the generic runner.
-# This preserves the fixed-D physical setup above; no D override is applied.
-cfg.integrator = Symbol(lowercase(strip(get(ENV, "ABP_INTEGRATOR", "euler"))))
-cfg.noise_proposal = Symbol(lowercase(strip(get(ENV, "ABP_NOISE_PROPOSAL", "random_walk"))))
-cfg.block_pcn_beta = env_float("ABP_BLOCK_PCN_BETA", cfg.block_pcn_beta)
-cfg.local_pcn_beta = env_float("ABP_LOCAL_PCN_BETA", cfg.local_pcn_beta)
-cfg.saved_path_time_thin = env_int("ABP_SAVED_PATH_TIME_THIN", cfg.saved_path_time_thin)
-cfg.max_saved_paths_per_window = env_int("ABP_MAX_SAVED_PATHS_PER_WINDOW", cfg.max_saved_paths_per_window)
-cfg.save_movie_paths = env_bool("ABP_SAVE_MOVIE_PATHS", cfg.save_movie_paths)
-cfg.save_muca_movie_paths = env_bool("ABP_SAVE_MUCA_MOVIE_PATHS", cfg.save_muca_movie_paths)
-cfg.movie_chain_id = env_int("ABP_MOVIE_CHAIN_ID", cfg.movie_chain_id)
-cfg.movie_stride = env_int("ABP_MOVIE_STRIDE", cfg.movie_stride)
-cfg.movie_path_time_thin = env_int("ABP_MOVIE_PATH_TIME_THIN", cfg.movie_path_time_thin)
-cfg.movie_max_trajectories = env_int("ABP_MOVIE_MAX_TRAJECTORIES", cfg.movie_max_trajectories)
-cfg.muca_movie_stride = env_int("ABP_MUCA_MOVIE_STRIDE", cfg.muca_movie_stride)
-cfg.muca_movie_max_trajectories = env_int("ABP_MUCA_MOVIE_MAX_TRAJECTORIES", cfg.muca_movie_max_trajectories)
-cfg.movie_endpoint_x_min = env_float("ABP_MOVIE_ENDPOINT_X_MIN", cfg.movie_endpoint_x_min)
-cfg.movie_endpoint_x_max = env_float("ABP_MOVIE_ENDPOINT_X_MAX", cfg.movie_endpoint_x_max)
-for arg in ARGS
-    if startswith(arg, "--integrator=")
-        cfg.integrator = Symbol(lowercase(strip(split(arg, '='; limit=2)[2])))
-    elseif startswith(arg, "--potential-lambda=")
-        cfg.potential_lambda = parse(Float64, split(arg, '='; limit=2)[2])
-    end
+if !haskey(ENV, "ABP_OUTPUT_DIR")
+    cfg.output_dir = joinpath("data", "D_T_speed_landscape",
+        "lambda_$(number_tag(cfg.potential_lambda))_D_$(number_tag(D))_T_$(number_tag(cfg.trajectory_T))_v_$(number_tag(cfg.v))")
 end
+1 <= cfg.n_prod_chains <= Threads.nthreads() || error("Production chains must not exceed allocated Julia threads.")
 abp_validate_config!(cfg)
+const N_TIME_STEPS = round(Int, cfg.trajectory_T / cfg.dt)
+N_TIME_STEPS >= 1 && isapprox(N_TIME_STEPS * cfg.dt, cfg.trajectory_T; rtol=0, atol=1e-10) ||
+    error("trajectory_T must be a positive integer multiple of dt for this study.")
 
-approx_muca_moves = round(
-    Int,
-    MUCA_MOVES_LAST_ITER * (N_MUCA_ITER + 1) / 2,
-)
-
+sampling_moves = sum(max(1, round(Int,
+    cfg.n_iter_steps_per_iter * iteration / (cfg.n_iter * Threads.nthreads()))) * Threads.nthreads()
+    for iteration in 1:cfg.n_iter)
+muca_thermal_moves = cfg.n_therm_muca * cfg.n_iter * Threads.nthreads()
+production_chains = min(cfg.n_prod_chains, cfg.n_prod_obs_total)
+production_thermal_moves = cfg.n_therm_prod * production_chains
 println("============================================================")
-println("Fixed-noise ABP speed landscape: MUCA -> production")
-println("D = Dt = Dr = ", D, " | v = ", V)
+println("D/T speed landscape; mode = ", RUN_OPTIONS.muca_weights_file === nothing ? "MUCA then production" : "production only")
+println("D = Dt = Dr = ", D, " | T = ", cfg.trajectory_T, " | v = ", cfg.v)
 println("Potential lambda = ", cfg.potential_lambda, " | k = 0.3")
-println("Integrator = ", cfg.integrator)
-println("Physical duration = ", cfg.trajectory_T, " | dt = ", cfg.dt)
-println("Julia threads = ", Threads.nthreads())
-println("MUCA iterations = ", N_MUCA_ITER)
-println("Approximate total MUCA sampling moves = ", approx_muca_moves)
-println("Production moves = ", N_PRODUCTION_MOVES)
-println("Production chains = ", N_PRODUCTION_CHAINS)
-println("Noise proposals are defined by the installed src/moves.jl",
-        " | block delta_xi = ", BLOCK_DXI,
-        " | local delta_xi = ", LOCAL_DXI)
-println("Path-observation stride = ", PATH_OBSERVATION_STRIDE)
-println("Path-orientation theta bins = ", N_PATH_THETA_BINS)
-println("Active-work observation stride = ", ACTIVE_WORK_OBSERVATION_STRIDE)
-println("Output = ", OUTPUT_DIR)
+println("dt = ", cfg.dt, " | integration steps = ", N_TIME_STEPS, " | stored grid points = ", N_TIME_STEPS + 1)
+println("Integrator = ", cfg.integrator, " | noise proposal = ", cfg.noise_proposal, " | seed = ", cfg.seed)
+println("Julia threads = ", Threads.nthreads(), " | production chains = ", production_chains)
+println("D-dependent MUCA iteration scaling = ", cfg.scale_n_iter_with_D)
+if RUN_OPTIONS.muca_weights_file === nothing
+    println("Maximum MUCA sampling moves = ", sampling_moves)
+    println("Maximum MUCA thermalization moves = ", muca_thermal_moves)
+    println("Maximum MUCA moves including thermalization = ", sampling_moves + muca_thermal_moves)
+else
+    println("Frozen weights source = ", RUN_OPTIONS.muca_weights_file)
+    println("MUCA budget values are unused; production restarts with configured fresh-chain warmup.")
+end
+println("Production moves = ", cfg.n_prod_obs_total, " | production thermalization moves = ", production_thermal_moves)
+println("A longer T increases physical integration work per proposed path; this is not a measured runtime prediction.")
+println("Output = ", cfg.output_dir)
 println("============================================================")
 
-# Inspect the complete cluster configuration without starting a simulation.
 if "--dry-run" in ARGS
     ABPNoiseSweep.abp_print_config(cfg)
-    println("Dry run requested; no simulation was started.")
+    if RUN_OPTIONS.muca_weights_file !== nothing
+        abp_load_muca_weights(cfg, D, RUN_OPTIONS.muca_weights_file;
+            legacy_potential_lambda=RUN_OPTIONS.legacy_potential_lambda,
+            legacy_integrator=RUN_OPTIONS.legacy_integrator)
+        println("Production-only weights validated for this exact D/T/v/model; no simulation started.")
+    end
+    println("Dry run requested; no simulation or checkpoint write was started.")
     exit(0)
 end
 
-# D_values contains exactly one value.  The package therefore runs one MUCA
-# stage and then production immediately, using the newly learned weights.
-result_files, data_files = run_abp_noise_sweep(cfg)
-
-println()
-println("SUCCESS: MUCA and production completed for v = ", V)
-println("Main result: ", only(result_files))
-println("CSV files written: ", length(data_files))
+result_files, data_files = if HAS_RUNTIME_OPTIONS
+    run_abp_noise_sweep(cfg; RUN_OPTIONS...)
+else
+    run_abp_noise_sweep(cfg)
+end
+println("SUCCESS: D=", D, ", T=", cfg.trajectory_T, ", v=", cfg.v, ", lambda=", cfg.potential_lambda)
+println("Main result: ", only(result_files), " | CSV files written: ", length(data_files))

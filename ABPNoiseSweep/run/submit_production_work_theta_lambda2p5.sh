@@ -2,9 +2,8 @@
 # Submit from ABPNoiseSweep after creating errors/ (Slurm opens logs first):
 #   mkdir -p errors
 #   sbatch run/submit_production_work_theta_lambda2p5.sh
-#SBATCH --job-name=abp_work_theta_lambda2p5_D0p025
+#SBATCH --job-name=lambda2p5_D0p025
 #SBATCH --partition=nariman
-#SBATCH --exclude=nariman[09-12]
 #SBATCH --time=7-00:00:00
 #SBATCH --nodes=1
 #SBATCH --ntasks=1
@@ -24,7 +23,7 @@ mkdir -p "$PROJECT_DIR/data" "$PROJECT_DIR/errors"
 
 # Fix the physical setup even if a previous shell exported different values.
 ABP_POTENTIAL_LAMBDA=2.5
-ABP_TRAJECTORY_T=40.0
+ABP_TRAJECTORY_T=50.0
 ABP_DT=0.01
 ABP_INTEGRATOR=euler
 ABP_NOISE_PROPOSAL=random_walk
@@ -93,13 +92,13 @@ fi
 
 # Same long production workload as the current speed submission.
 # Seven days is the requested time limit, not a measured completion guarantee.
-: "${ABP_N_ITER:=200}"
+: "${ABP_N_ITER:=250}"
 : "${ABP_N_ITER_STEPS_PER_ITER:=800000000}"
 : "${ABP_N_THERM_MUCA:=1000000}"
 : "${ABP_BLOCK_DXI:=0.05}"
 : "${ABP_LOCAL_DXI:=0.8}"
 
-: "${ABP_N_PROD_OBS_TOTAL:=55000000000}"
+: "${ABP_N_PROD_OBS_TOTAL:=100000000000}"
 : "${ABP_N_PROD_CHAINS:=$JULIA_NUM_THREADS}"
 : "${ABP_N_THERM_PROD:=1000000}"
 : "${ABP_PROD_STRIDE:=10000}"
