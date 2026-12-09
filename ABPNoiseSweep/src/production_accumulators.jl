@@ -9,7 +9,8 @@ function abp_make_prod_accumulator(
     edges_path_y,
     edges_path_theta,
     n_windows,
-    n_path_windows,
+    n_path_windows;
+    n_path_slabs::Int=0,
 )
     return (
         counts_x_T_biased   = zeros(Float64, length(edges_x_T) - 1),
@@ -49,6 +50,54 @@ function abp_make_prod_accumulator(
         counts_path_xtheta_unbiased = zeros(
             Float64, length(edges_path_x) - 1, length(edges_path_theta) - 1,
         ),
+
+        # Joint occupation histograms P(y(t), theta(t) | x(t) in slab, x(T)>0.5),
+        # one per x slab (production.jl: path_slab_specs).  They resolve the
+        # orientation at a given height, which the x-theta histogram cannot
+        # (it mixes all heights).  Theta is wrapped to [0, 2pi).
+        counts_path_ytheta_biased = [
+            zeros(Float64, length(edges_path_y) - 1, length(edges_path_theta) - 1)
+            for _ in 1:n_path_slabs
+        ],
+        counts_path_ytheta_unbiased = [
+            zeros(Float64, length(edges_path_y) - 1, length(edges_path_theta) - 1)
+            for _ in 1:n_path_slabs
+        ],
+        n_path_ytheta_out_biased   = zeros(Int, n_path_slabs),
+        n_path_ytheta_out_unbiased = zeros(Int, n_path_slabs),
+
+        # Reactive-segment occupation for x(T)>0.5: only the points between the
+        # last exit from the well set A and the first entry into B (x >= x_B),
+        # the trajectory analogue of the TPT reactive density.  Excludes the
+        # time spent in the well before the escape (production.jl: reactive_spec).
+        counts_reactive_xy_biased = zeros(
+            Float64, length(edges_path_x) - 1, length(edges_path_y) - 1,
+        ),
+        counts_reactive_xy_unbiased = zeros(
+            Float64, length(edges_path_x) - 1, length(edges_path_y) - 1,
+        ),
+        counts_reactive_xtheta_biased = zeros(
+            Float64, length(edges_path_x) - 1, length(edges_path_theta) - 1,
+        ),
+        counts_reactive_xtheta_unbiased = zeros(
+            Float64, length(edges_path_x) - 1, length(edges_path_theta) - 1,
+        ),
+        counts_reactive_ytheta_biased = [
+            zeros(Float64, length(edges_path_y) - 1, length(edges_path_theta) - 1)
+            for _ in 1:n_path_slabs
+        ],
+        counts_reactive_ytheta_unbiased = [
+            zeros(Float64, length(edges_path_y) - 1, length(edges_path_theta) - 1)
+            for _ in 1:n_path_slabs
+        ],
+        n_reactive_traj_biased     = [0],
+        sum_w_reactive_traj        = [0.0],
+        reactive_time_sum_biased   = [0.0],
+        reactive_time_sum_unbiased = [0.0],
+        n_reactive_no_A            = [0],
+        n_reactive_no_B            = [0],
+        n_reactive_xy_out_biased   = [0],
+        n_reactive_xy_out_unbiased = [0],
 
         n_path_traj_biased   = zeros(Int, n_path_windows),
         n_path_traj_unbiased = zeros(Int, n_path_windows),
@@ -140,6 +189,26 @@ function abp_merge_prod_accumulators!(a, b; max_saved_paths_per_window::Int, max
     end
     a.counts_path_xtheta_biased   .+= b.counts_path_xtheta_biased
     a.counts_path_xtheta_unbiased .+= b.counts_path_xtheta_unbiased
+    for i in eachindex(a.counts_path_ytheta_biased)
+        a.counts_path_ytheta_biased[i]   .+= b.counts_path_ytheta_biased[i]
+        a.counts_path_ytheta_unbiased[i] .+= b.counts_path_ytheta_unbiased[i]
+    end
+    a.n_path_ytheta_out_biased   .+= b.n_path_ytheta_out_biased
+    a.n_path_ytheta_out_unbiased .+= b.n_path_ytheta_out_unbiased
+
+    a.counts_reactive_xy_biased       .+= b.counts_reactive_xy_biased
+    a.counts_reactive_xy_unbiased     .+= b.counts_reactive_xy_unbiased
+    a.counts_reactive_xtheta_biased   .+= b.counts_reactive_xtheta_biased
+    a.counts_reactive_xtheta_unbiased .+= b.counts_reactive_xtheta_unbiased
+    for i in eachindex(a.counts_reactive_ytheta_biased)
+        a.counts_reactive_ytheta_biased[i]   .+= b.counts_reactive_ytheta_biased[i]
+        a.counts_reactive_ytheta_unbiased[i] .+= b.counts_reactive_ytheta_unbiased[i]
+    end
+    for f in (:n_reactive_traj_biased, :sum_w_reactive_traj, :reactive_time_sum_biased,
+              :reactive_time_sum_unbiased, :n_reactive_no_A, :n_reactive_no_B,
+              :n_reactive_xy_out_biased, :n_reactive_xy_out_unbiased)
+        getproperty(a, f)[1] += getproperty(b, f)[1]
+    end
 
     a.n_path_traj_biased   .+= b.n_path_traj_biased
     a.n_path_traj_unbiased .+= b.n_path_traj_unbiased
@@ -272,6 +341,8 @@ function abp_add_whole_path_conditioned_windows!(
     path_x_min::Real=-0.6,
     compute_route_metrics::Bool=false,
     route_crossing_x::Real=0.0,
+    path_slabs=(),
+    reactive=nothing,
 )
     # The endpoint condition is evaluated before this function is called.
     # The trajectory is scanned once and accumulated into every matching endpoint window.
@@ -315,7 +386,8 @@ function abp_add_whole_path_conditioned_windows!(
             abp_add_path_point_conditioned_windows!(
                 acc, sys.xs[k], sys.θs[k], path_window_indices, edges_path_x,
                 edges_path_y, edges_path_theta, accumulate_theta,
-                unbias_weight, use_unbiased, path_x_min,
+                unbias_weight, use_unbiased, path_x_min;
+                path_slabs=path_slabs,
             )
         end
     else
@@ -325,9 +397,17 @@ function abp_add_whole_path_conditioned_windows!(
             abp_add_path_point_conditioned_windows!(
                 acc, sys.xs[k], sys.θs[k], path_window_indices, edges_path_x,
                 edges_path_y, edges_path_theta, accumulate_theta,
-                unbias_weight, use_unbiased, path_x_min,
+                unbias_weight, use_unbiased, path_x_min;
+                path_slabs=path_slabs,
             )
         end
+    end
+
+    if accumulate_theta && reactive !== nothing
+        abp_add_reactive_segment!(
+            acc, sys, edges_path_x, edges_path_y, edges_path_theta, unbias_weight,
+            use_unbiased, reactive; path_time_stride=path_time_stride, path_slabs=path_slabs,
+        )
     end
 
     return compute_route_metrics ? (
@@ -338,6 +418,97 @@ function abp_add_whole_path_conditioned_windows!(
         crossing_time = crossing_time,
         has_crossing = has_crossing,
     ) : nothing
+end
+
+"""
+    abp_in_reactive_A(position, reactive)
+
+Well set A: the ellipse ((x - x_c)/a_x)^2 + ((y - y_c)/a_y)^2 <= 1 around the left
+minimum.  It must contain the attractor ring of the active particle at the speed
+used (the ring widens with v; see production.jl: reactive_spec).
+"""
+@inline function abp_in_reactive_A(position, reactive)
+    u = (position[1] - reactive.xA_c) / reactive.ax
+    w = (position[2] - reactive.yA_c) / reactive.ay
+    return u * u + w * w <= 1.0
+end
+
+"""
+    abp_add_reactive_segment!(acc, sys, ...)
+
+Occupation of the reactive segment of one trajectory: the points k with
+k_A < k <= k_B, where k_B is the first time step with x >= x_B and k_A the last
+step before k_B that lies in A.  This removes the time spent in (and returning to)
+the well before the escape, which dominates the whole-path occupation for x < -0.7.
+Points are taken on the same time grid as the whole-path histograms
+((k - 1) % path_time_stride == 0) and without the whole-path x filter.
+"""
+function abp_add_reactive_segment!(
+    acc, sys, edges_path_x, edges_path_y, edges_path_theta,
+    unbias_weight::Real, use_unbiased::Bool, reactive;
+    path_time_stride::Int=1,
+    path_slabs=(),
+)
+    xs = sys.xs
+    n = length(xs)
+    k_B = 0
+    @inbounds for k in 1:n
+        if xs[k][1] >= reactive.xB
+            k_B = k
+            break
+        end
+    end
+    if k_B == 0
+        acc.n_reactive_no_B[1] += 1
+        return false
+    end
+    k_A = 0
+    @inbounds for k in (k_B - 1):-1:1
+        if abp_in_reactive_A(xs[k], reactive)
+            k_A = k
+            break
+        end
+    end
+    if k_A == 0
+        acc.n_reactive_no_A[1] += 1
+        return false
+    end
+
+    duration = (k_B - k_A) * sys.dt
+    acc.n_reactive_traj_biased[1] += 1
+    acc.reactive_time_sum_biased[1] += duration
+    if use_unbiased
+        acc.sum_w_reactive_traj[1] += unbias_weight
+        acc.reactive_time_sum_unbiased[1] += unbias_weight * duration
+    end
+
+    @inbounds for k in (k_A + 1):k_B
+        (k - 1) % path_time_stride == 0 || continue
+        x = xs[k][1]
+        y = xs[k][2]
+        theta_wrapped = mod2pi(sys.θs[k])
+        ok_b = abp_add_weighted_joint!(acc.counts_reactive_xy_biased, edges_path_x, edges_path_y, x, y, 1.0)
+        ok_b || (acc.n_reactive_xy_out_biased[1] += 1)
+        abp_add_weighted_joint!(acc.counts_reactive_xtheta_biased, edges_path_x, edges_path_theta,
+                                x, theta_wrapped, 1.0)
+        if use_unbiased
+            ok_u = abp_add_weighted_joint!(acc.counts_reactive_xy_unbiased, edges_path_x, edges_path_y,
+                                           x, y, unbias_weight)
+            ok_u || (acc.n_reactive_xy_out_unbiased[1] += 1)
+            abp_add_weighted_joint!(acc.counts_reactive_xtheta_unbiased, edges_path_x, edges_path_theta,
+                                    x, theta_wrapped, unbias_weight)
+        end
+        for (is, slab) in enumerate(path_slabs)
+            slab.lo <= x < slab.hi || continue
+            abp_add_weighted_joint!(acc.counts_reactive_ytheta_biased[is], edges_path_y, edges_path_theta,
+                                    y, theta_wrapped, 1.0)
+            use_unbiased && abp_add_weighted_joint!(
+                acc.counts_reactive_ytheta_unbiased[is], edges_path_y, edges_path_theta,
+                y, theta_wrapped, unbias_weight,
+            )
+        end
+    end
+    return true
 end
 
 @inline function abp_add_path_point_conditioned_windows!(
@@ -351,7 +522,8 @@ end
     accumulate_theta::Bool,
     unbias_weight::Real,
     use_unbiased::Bool,
-    path_x_min::Real,
+    path_x_min::Real;
+    path_slabs=(),
 )
     x = position[1]
     y = position[2]
@@ -401,6 +573,23 @@ end
                 unbias_weight,
             )
             ok_xtheta_u || (acc.n_path_xtheta_out_unbiased[1] += 1)
+        end
+
+        # Height-resolved orientation inside each x slab (lo <= x < hi).
+        for (is, slab) in enumerate(path_slabs)
+            slab.lo <= x < slab.hi || continue
+            ok_b = abp_add_weighted_joint!(
+                acc.counts_path_ytheta_biased[is], edges_path_y, edges_path_theta,
+                y, theta_wrapped, 1.0,
+            )
+            ok_b || (acc.n_path_ytheta_out_biased[is] += 1)
+            if use_unbiased
+                ok_u = abp_add_weighted_joint!(
+                    acc.counts_path_ytheta_unbiased[is], edges_path_y, edges_path_theta,
+                    y, theta_wrapped, unbias_weight,
+                )
+                ok_u || (acc.n_path_ytheta_out_unbiased[is] += 1)
+            end
         end
     end
 

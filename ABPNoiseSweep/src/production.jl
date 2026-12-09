@@ -53,6 +53,22 @@ function abp_run_production_one_case(cfg::ABPNoiseSweepConfig, D::Real, muca)
     path_theta_window = active_work_path_window
     active_work_crossing_x = 0.0
 
+    # x slabs with a joint (y, theta) occupation histogram for x(T)>0.5: the
+    # orientation at a given height (e.g. on the lateral route), which the
+    # x-theta histogram mixes over all heights.  lo <= x(t) < hi.
+    path_slab_specs = [
+        (key=:upstream, lo=-0.4,  hi=-0.2, label="-0.4 <= x(t) < -0.2"),
+        (key=:crossing, lo=-0.05, hi=0.05, label="-0.05 <= x(t) < 0.05"),
+    ]
+    path_slabs = Tuple((lo=s.lo, hi=s.hi) for s in path_slab_specs)
+
+    # Reactive segment for x(T)>0.5 (production_accumulators.jl:
+    # abp_add_reactive_segment!): from the last exit from the well set A to the
+    # first entry into B = {x >= xB}.  A is an ellipse around the left minimum that
+    # contains the active attractor ring up to v ~ 1.5 v_c (ring |y| <= 0.22 there).
+    reactive_spec = (xA_c=-1.0, yA_c=0.0, ax=0.12, ay=0.25, xB=0.5,
+                     label="last exit from ((x+1)/0.12)^2+(y/0.25)^2<=1 to first x>=0.5")
+
     n_prod_chains = cfg.production_parallel ? max(1, cfg.n_prod_chains) : 1
     n_prod_chains = min(n_prod_chains, cfg.n_prod_obs_total)
     if cfg.save_movie_paths && cfg.movie_max_trajectories > 0 && cfg.movie_chain_id > n_prod_chains
@@ -67,7 +83,8 @@ function abp_run_production_one_case(cfg::ABPNoiseSweepConfig, D::Real, muca)
         abp_make_prod_accumulator(
             edges_x_T, edges_y_T, edges_y_mean, edges_y_int,
             edges_path_x, edges_path_y, edges_path_theta,
-            n_windows, n_path_windows,
+            n_windows, n_path_windows;
+            n_path_slabs=length(path_slab_specs),
         )
         for _ in 1:n_prod_chains
     ]
@@ -132,7 +149,9 @@ function abp_run_production_one_case(cfg::ABPNoiseSweepConfig, D::Real, muca)
                     path_theta_window,
                     active_work_path_window, active_work_crossing_x,
                     chain_id, n_steps_chain[chain_id], production_rt_min, production_rt_max,
-                    moves_prod, move_weights_prod, max_saved_paths_per_window_chain,
+                    moves_prod, move_weights_prod, max_saved_paths_per_window_chain;
+                    path_slabs=path_slabs,
+                    reactive=reactive_spec,
                 )
             end
         else
@@ -146,7 +165,9 @@ function abp_run_production_one_case(cfg::ABPNoiseSweepConfig, D::Real, muca)
                     path_theta_window,
                     active_work_path_window, active_work_crossing_x,
                     chain_id, n_steps_chain[chain_id], production_rt_min, production_rt_max,
-                    moves_prod, move_weights_prod, max_saved_paths_per_window_chain,
+                    moves_prod, move_weights_prod, max_saved_paths_per_window_chain;
+                    path_slabs=path_slabs,
+                    reactive=reactive_spec,
                 )
             end
         end
@@ -157,7 +178,8 @@ function abp_run_production_one_case(cfg::ABPNoiseSweepConfig, D::Real, muca)
     acc = abp_make_prod_accumulator(
         edges_x_T, edges_y_T, edges_y_mean, edges_y_int,
         edges_path_x, edges_path_y, edges_path_theta,
-        n_windows, n_path_windows,
+        n_windows, n_path_windows;
+        n_path_slabs=length(path_slab_specs),
     )
     for i in eachindex(accs)
         abp_merge_prod_accumulators!(
@@ -202,6 +224,22 @@ function abp_run_production_one_case(cfg::ABPNoiseSweepConfig, D::Real, muca)
     println("  out of range x-theta biased/unbiased = ",
             acc.n_path_xtheta_out_biased[1], "/",
             acc.n_path_xtheta_out_unbiased[1])
+    for (is, spec) in enumerate(path_slab_specs)
+        println("  slab ", spec.key, " (", spec.label, "): y-theta mass unbiased = ",
+                sum(acc.counts_path_ytheta_unbiased[is]),
+                " | out of range biased/unbiased = ",
+                acc.n_path_ytheta_out_biased[is], "/", acc.n_path_ytheta_out_unbiased[is])
+    end
+    n_rx = acc.n_reactive_traj_biased[1]
+    println("Reactive-segment diagnostics for x(T)>0.5 (", reactive_spec.label, "):")
+    println("  segments biased = ", n_rx,
+            " | no B entry/no A visit before B = ", acc.n_reactive_no_B[1], "/", acc.n_reactive_no_A[1],
+            " | xy out of range biased/unbiased = ",
+            acc.n_reactive_xy_out_biased[1], "/", acc.n_reactive_xy_out_unbiased[1])
+    println("  mean segment duration biased = ",
+            n_rx > 0 ? acc.reactive_time_sum_biased[1] / n_rx : NaN,
+            " | unbiased = ",
+            acc.sum_w_reactive_traj[1] > 0 ? acc.reactive_time_sum_unbiased[1] / acc.sum_w_reactive_traj[1] : NaN)
     work_mass = sum(acc.active_work_mass_unbiased)
     work_mean = work_mass > 0.0 ?
         sum(acc.active_work_sum_unbiased) / work_mass : NaN
@@ -234,6 +272,8 @@ function abp_run_production_one_case(cfg::ABPNoiseSweepConfig, D::Real, muca)
         path_window_keys = path_window_keys,
         path_x_min = path_x_min,
         path_theta_window = path_theta_window,
+        path_slab_specs = path_slab_specs,
+        reactive_spec = reactive_spec,
         active_work_path_window = active_work_path_window,
         active_work_crossing_x = active_work_crossing_x,
         learned_logw_values = learned_logw_values,
@@ -256,7 +296,9 @@ function abp_run_production_chain!(
     path_theta_window::Int,
     active_work_path_window::Int, active_work_crossing_x::Real,
     chain_id::Int, n_prod_steps::Int, production_rt_min::Real, production_rt_max::Real,
-    moves_prod, move_weights_prod, max_saved_paths_per_window_chain::Int,
+    moves_prod, move_weights_prod, max_saved_paths_per_window_chain::Int;
+    path_slabs=(),
+    reactive=nothing,
 )
     sys = ABPTrajectory(
         Xoshiro(cfg.seed + 700_000 + 1_000_000 * round(Int, 10_000 * D) + 10_000 * chain_id),
@@ -362,6 +404,8 @@ function abp_run_production_chain!(
                     path_x_min=path_x_min,
                     compute_route_metrics=measure_active_work,
                     route_crossing_x=active_work_crossing_x,
+                    path_slabs=path_slabs,
+                    reactive=reactive,
                 )
                 route_metrics === nothing || abp_add_active_work_crossing!(
                     acc, edges_y_T, route_metrics, w_path,

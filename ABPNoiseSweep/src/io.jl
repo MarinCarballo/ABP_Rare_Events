@@ -212,6 +212,50 @@ function abp_save_case_jld2(cfg::ABPNoiseSweepConfig, D::Real, muca, prod)
                     acc.n_path_xtheta_out_biased[1]
                 file["$base/diagnostics/out_path_x_theta_unbiased"] =
                     acc.n_path_xtheta_out_unbiased[1]
+                # Height-resolved orientation in x slabs: P(y, theta | slab, window).
+                slab_specs = hasproperty(prod, :path_slab_specs) ? prod.path_slab_specs : ()
+                if !isempty(slab_specs)
+                    file["$base/slabs/order"] = [string(sp.key) for sp in slab_specs]
+                    for (is, sp) in enumerate(slab_specs)
+                        sbase = "$base/slabs/$(sp.key)"
+                        file["$sbase/label"] = sp.label
+                        file["$sbase/x_lo"] = sp.lo
+                        file["$sbase/x_hi"] = sp.hi
+                        file["$sbase/biased/path_y_theta"] = acc.counts_path_ytheta_biased[is]
+                        file["$sbase/unbiased/path_y_theta"] = acc.counts_path_ytheta_unbiased[is]
+                        file["$sbase/diagnostics/out_path_y_theta_biased"] =
+                            acc.n_path_ytheta_out_biased[is]
+                        file["$sbase/diagnostics/out_path_y_theta_unbiased"] =
+                            acc.n_path_ytheta_out_unbiased[is]
+                    end
+                end
+                # Reactive segment (last exit from A -> first entry x >= x_B).
+                if hasproperty(prod, :reactive_spec)
+                    rs = prod.reactive_spec
+                    rbase = "$base/reactive"
+                    file["$rbase/label"] = rs.label
+                    file["$rbase/A_x_center"] = rs.xA_c
+                    file["$rbase/A_y_center"] = rs.yA_c
+                    file["$rbase/A_x_semiaxis"] = rs.ax
+                    file["$rbase/A_y_semiaxis"] = rs.ay
+                    file["$rbase/B_x_min"] = rs.xB
+                    file["$rbase/biased/path_x_y"] = acc.counts_reactive_xy_biased
+                    file["$rbase/unbiased/path_x_y"] = acc.counts_reactive_xy_unbiased
+                    file["$rbase/biased/path_x_theta"] = acc.counts_reactive_xtheta_biased
+                    file["$rbase/unbiased/path_x_theta"] = acc.counts_reactive_xtheta_unbiased
+                    for (is, sp) in enumerate(slab_specs)
+                        file["$rbase/slabs/$(sp.key)/biased/path_y_theta"] = acc.counts_reactive_ytheta_biased[is]
+                        file["$rbase/slabs/$(sp.key)/unbiased/path_y_theta"] = acc.counts_reactive_ytheta_unbiased[is]
+                    end
+                    file["$rbase/diagnostics/n_segments_biased"] = acc.n_reactive_traj_biased[1]
+                    file["$rbase/diagnostics/sum_w_segments"] = acc.sum_w_reactive_traj[1]
+                    file["$rbase/diagnostics/duration_sum_biased"] = acc.reactive_time_sum_biased[1]
+                    file["$rbase/diagnostics/duration_sum_unbiased"] = acc.reactive_time_sum_unbiased[1]
+                    file["$rbase/diagnostics/n_no_B"] = acc.n_reactive_no_B[1]
+                    file["$rbase/diagnostics/n_no_A"] = acc.n_reactive_no_A[1]
+                    file["$rbase/diagnostics/out_path_x_y_biased"] = acc.n_reactive_xy_out_biased[1]
+                    file["$rbase/diagnostics/out_path_x_y_unbiased"] = acc.n_reactive_xy_out_unbiased[1]
+                end
             end
 
             file["$base/diagnostics/n_biased"] = acc.n_path_traj_biased[iw]
@@ -300,6 +344,29 @@ function abp_save_case_jld2(cfg::ABPNoiseSweepConfig, D::Real, muca, prod)
                 vec(path_xtheta_chain)
             file["$path_base/unbiased/path_x_theta_shape"] =
                 collect(size(path_xtheta_chain))
+            if hasproperty(prod, :path_slab_specs)
+                for (is, sp) in enumerate(prod.path_slab_specs)
+                    ytheta_chain = chain_acc.counts_path_ytheta_unbiased[is]
+                    file["$path_base/unbiased/slab_$(sp.key)_path_y_theta_flat_julia_column_major"] =
+                        vec(ytheta_chain)
+                    file["$path_base/unbiased/slab_$(sp.key)_path_y_theta_shape"] =
+                        collect(size(ytheta_chain))
+                end
+            end
+            if hasproperty(prod, :reactive_spec)
+                for (name, arr) in (("reactive_path_x_y", chain_acc.counts_reactive_xy_unbiased),
+                                    ("reactive_path_x_theta", chain_acc.counts_reactive_xtheta_unbiased))
+                    file["$path_base/unbiased/$(name)_flat_julia_column_major"] = vec(arr)
+                    file["$path_base/unbiased/$(name)_shape"] = collect(size(arr))
+                end
+                for (is, sp) in enumerate(prod.path_slab_specs)
+                    arr = chain_acc.counts_reactive_ytheta_unbiased[is]
+                    file["$path_base/unbiased/reactive_slab_$(sp.key)_path_y_theta_flat_julia_column_major"] = vec(arr)
+                    file["$path_base/unbiased/reactive_slab_$(sp.key)_path_y_theta_shape"] = collect(size(arr))
+                end
+                file["$path_base/reactive/sum_w_segments"] = chain_acc.sum_w_reactive_traj[1]
+                file["$path_base/reactive/duration_sum_unbiased"] = chain_acc.reactive_time_sum_unbiased[1]
+            end
 
             work_base = "$base/active_work"
             file["$work_base/unbiased/mass"] = chain_acc.active_work_mass_unbiased
@@ -898,6 +965,29 @@ function abp_export_case_data_csvs(file_path::AbstractString; output_dir::Abstra
                          for ix in eachindex(path_x_centers)
                          for itheta in eachindex(path_theta_centers)),
                     ))
+                end
+
+                if haskey(file, "$base/slabs/order")
+                    for skey_raw in collect(file["$base/slabs/order"])
+                        skey = string(skey_raw)
+                        sbase = "$base/slabs/$skey"
+                        yt_b = Array(file["$sbase/biased/path_y_theta"])
+                        yt_u = Array(file["$sbase/unbiased/path_y_theta"])
+                        yt_b_pdf = abp_safe_pdf2_from_mass(yt_b, path_y_edges, path_theta_edges)
+                        yt_u_pdf = abp_safe_pdf2_from_mass(yt_u, path_y_edges, path_theta_edges)
+                        x_lo = Float64(file["$sbase/x_lo"])
+                        x_hi = Float64(file["$sbase/x_hi"])
+                        push!(outs, abp_write_csv(
+                            joinpath(case_dir, "endpoint_$(key)_slab_$(skey)_path_y_theta_long.csv"),
+                            ["slab_x_lo", "slab_x_hi", "path_y_center", "path_theta_center",
+                             "biased_count", "unbiased_count", "biased_pdf", "unbiased_pdf"],
+                            ((x_lo, x_hi, path_y_centers[iy], path_theta_centers[itheta],
+                              yt_b[iy, itheta], yt_u[iy, itheta],
+                              yt_b_pdf[iy, itheta], yt_u_pdf[iy, itheta])
+                             for iy in eachindex(path_y_centers)
+                             for itheta in eachindex(path_theta_centers)),
+                        ))
+                    end
                 end
             end
         else
