@@ -32,6 +32,9 @@ D=0.010
 T=50.0
 DT=0.01
 NPROD=300000000000         # 3e11 production moves
+# Whole-path histograms keep x(t) > PATH_FILTER. The default (-1) cut the well cloud in half; -1.5 is
+# the lower edge of the path x grid, and the cloud reaches only x ~ -1.3 (D <= 0.025).
+PATH_FILTER=-1.5
 
 # Columns: v  v/v_c label (FP speed grid, v = ratio * 0.3325)
 CASES=(
@@ -54,13 +57,13 @@ for case in "${CASES[@]}"; do
     read -r V LABEL <<< "$case"
     name="abp_D${D//./p}_v${V//./p}"
     echo "------------------------------------------------------------"
-    echo "D=$D v=$V (v/vc ~ $LABEL) T=$T dt=$DT production moves=$NPROD commit=$COMMIT"
+    echo "D=$D v=$V (v/vc ~ $LABEL) T=$T dt=$DT production moves=$NPROD path filter x>$PATH_FILTER commit=$COMMIT"
     if [[ "$DRY_RUN" == true ]]; then
         ABP_D_VALUES="$D" ABP_V="$V" ABP_TRAJECTORY_T="$T" ABP_DT="$DT" ABP_N_PROD_OBS_TOTAL="$NPROD" \
-            bash run/submit_low_noise_single.sh --dry-run
+            ABP_PATH_FILTER_X_MIN="$PATH_FILTER" bash run/submit_low_noise_single.sh --dry-run
     else
         job_id=$(ABP_D_VALUES="$D" ABP_V="$V" ABP_TRAJECTORY_T="$T" ABP_DT="$DT" ABP_N_PROD_OBS_TOTAL="$NPROD" \
-            sbatch --parsable --export=ALL --job-name="$name" run/submit_low_noise_single.sh)
+            ABP_PATH_FILTER_X_MIN="$PATH_FILTER" sbatch --parsable --export=ALL --job-name="$name" run/submit_low_noise_single.sh)
         echo "submitted job $job_id"
         echo "$(date -Iseconds),$job_id,$D,$V,$LABEL,$T,$DT,$NPROD,$COMMIT" >> "$LEDGER"
     fi
